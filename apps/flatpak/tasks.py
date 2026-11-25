@@ -45,6 +45,28 @@ def _host_uses_lib64():
     return os.path.isdir('/usr/lib64') and not os.path.islink('/usr/lib64')
 
 
+def _looks_like_flatpak_manifest(path):
+    """Best-effort check that *path* parses and has the shape of a flatpak
+    manifest (app-id/id + modules), to avoid auto-detection picking up
+    unrelated JSON/YAML files (e.g. .devcontainer/devcontainer.json,
+    package.json, appdata metadata)."""
+    if path.endswith('.metainfo.xml'):
+        return True  # accepted on extension alone — not JSON/YAML
+    try:
+        with open(path, 'r') as fh:
+            content = fh.read()
+        if path.endswith(('.yml', '.yaml')):
+            import yaml
+            data = yaml.safe_load(content)
+        else:
+            data = json.loads(content)
+        if not isinstance(data, dict):
+            return False
+        return ('app-id' in data or 'id' in data) and 'modules' in data
+    except Exception:
+        return False
+
+
 def normalize_manifest_libdirs(manifest_file, build=None):
     """
     On hosts where CMake/Meson default to ``lib64`` (RHEL9/x86_64 etc.),
@@ -845,11 +867,15 @@ def package_from_git_task(self, package_id):
             MANIFEST_EXTS = ('.json', '.yml', '.yaml', '.metainfo.xml')
             candidates = []
             for entry in os.scandir(source_dir):
+                if entry.name.startswith('.'):
+                    continue  # skip dotfiles/dotdirs (.devcontainer, .github, .vscode, ...)
                 if entry.is_file() and entry.name.endswith(MANIFEST_EXTS):
                     candidates.append(entry.path)
                 elif entry.is_dir(follow_symlinks=False):
                     try:
                         for sub in os.scandir(entry.path):
+                            if sub.name.startswith('.'):
+                                continue
                             if sub.is_file() and sub.name.endswith(MANIFEST_EXTS):
                                 candidates.append(sub.path)
                     except PermissionError:
@@ -866,6 +892,8 @@ def package_from_git_task(self, package_id):
                     return 1
                 return 0
             for path in sorted(candidates, key=_score, reverse=True):
+                if not _looks_like_flatpak_manifest(path):
+                    continue
                 manifest_file = path
                 log_build(build, 'warning',
                     f"Manifest not found by expected name — using detected file: {os.path.relpath(path, source_dir)}")
