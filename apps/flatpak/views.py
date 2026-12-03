@@ -27,6 +27,38 @@ from .utils.ostree import init_ostree_repo, sign_repo_summary, delete_ostree_rep
 logger = logging.getLogger(__name__)
 
 
+def _promotion_dependency_response(request, data, item, check_targets=True, queue=False):
+    from apps.flatpak.utils.promotion_dependencies import DependencyCheckError, enforce_dependencies
+    from apps.flatpak.promotion_workflows import WorkflowDispatchError, create_workflow
+
+    try:
+        enforce_dependencies(
+            request.user, item,
+            allow_missing=data.get('allow_missing_dependencies', False),
+            accepted_repository_ids=data.get('accepted_repository_ids', []),
+            check_targets=check_targets,
+        )
+        if queue:
+            workflow = create_workflow(request.user, {
+                'items': [item],
+                'dependency_policy': 'ignore' if data.get('allow_missing_dependencies', False) else 'require',
+                'accepted_repository_ids': data.get('accepted_repository_ids', []),
+            })
+            return JsonResponse({
+                'status': 'ok', 'promotion_id': workflow.plan['items'][0]['promotion_id'],
+                'workflow_id': workflow.pk,
+            })
+    except (DependencyCheckError, ValidationError, subprocess.SubprocessError, OSError) as exc:
+        logger.warning('Promotion dependency check failed: %s', exc)
+        return JsonResponse({
+            'error': str(exc),
+            'missing_dependencies': getattr(exc, 'plan', {}).get('missing_dependencies', []),
+        }, status=409)
+    except WorkflowDispatchError as exc:
+        return JsonResponse({'error': str(exc), 'workflow_id': exc.workflow.pk}, status=503)
+    return None
+
+
 def _has_scoped_permission(user, resource, action, legacy_resource=None, legacy_action=None):
     """Check a permission globally or in an organisation, with legacy fallback."""
     allowed = user.has_permission(resource, action) or bool(
@@ -858,7 +890,7 @@ class PackageCheckAvailableView(LoginRequiredMixin, View):
         })
 
 
-def get_available_promotion_targets(build):
+def get_available_promotion_targets(build, ignore_promotion_id=None):
     """
     Returns list of Repository objects that this build can currently be promoted to.
     Chain enforcement: a child repo is available only when all of its parents
@@ -871,7 +903,7 @@ def get_available_promotion_targets(build):
     )
     # Repos with a pending/promoting/promoted record — don't offer these again
     taken_ids = set(
-        build.promotions.exclude(status='failed').values_list('target_repo_id', flat=True)
+        build.promotions.exclude(status='failed').exclude(pk=ignore_promotion_id).values_list('target_repo_id', flat=True)
     )
     available = []
     visited = {source_repo.id}
@@ -888,7 +920,7 @@ def get_available_promotion_targets(build):
     return available
 
 
-def get_available_bst_promotion_targets(build):
+def get_available_bst_promotion_targets(build, ignore_promotion_id=None):
     """
     Returns list of Repository objects that this BST build can currently be promoted to.
     Same chain logic as get_available_promotion_targets but for BST builds.
@@ -898,7 +930,7 @@ def get_available_bst_promotion_targets(build):
         build.bst_promotions.filter(status='promoted').values_list('target_repo_id', flat=True)
     )
     taken_ids = set(
-        build.bst_promotions.exclude(status='failed').values_list('target_repo_id', flat=True)
+        build.bst_promotions.exclude(status='failed').exclude(pk=ignore_promotion_id).values_list('target_repo_id', flat=True)
     )
     available = []
     visited = {source_repo.id}
@@ -914,7 +946,7 @@ def get_available_bst_promotion_targets(build):
     return available
 
 
-def get_available_external_ref_promotion_targets(external_ref, current_version=None):
+def get_available_external_ref_promotion_targets(external_ref, current_version=None, ignore_promotion_id=None):
     """
     Returns list of Repository objects that this ExternalRef can currently be
     promoted to. Same chain logic as package/BST promotions.
@@ -932,7 +964,7 @@ def get_available_external_ref_promotion_targets(external_ref, current_version=N
         version_promotions.filter(status='promoted').values_list('target_repo_id', flat=True)
     )
     taken_ids = set(
-        version_promotions.exclude(status='failed').values_list('target_repo_id', flat=True)
+        version_promotions.exclude(status='failed').exclude(pk=ignore_promotion_id).values_list('target_repo_id', flat=True)
     )
     available = []
     visited = {source_repo.id}
@@ -1114,19 +1146,9 @@ class PromoteView(LoginRequiredMixin, View):
                 {'error': f'Cannot promote to {target_repo.name}: prerequisites not met or already promoted'},
                 status=400
             )
-        try:
-            promotion = Promotion.objects.create(
-                build=build,
-                package=build.package,
-                target_repo=target_repo,
-                status='pending',
-                promoted_by=request.user,
-            )
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=400)
-        from apps.flatpak.tasks import promote_build_task
-        promote_build_task.delay(promotion.id)
-        return JsonResponse({'status': 'ok', 'promotion_id': promotion.id})
+        return _promotion_dependency_response(request, data, {
+            'kind': 'build', 'id': build.pk, 'target_repo_id': target_repo_id,
+        }, queue=True)
 
 
 class PromotionRetryView(LoginRequiredMixin, View):
@@ -1148,6 +1170,14 @@ class PromotionRetryView(LoginRequiredMixin, View):
                 {'error': f'Promotion is {promotion.status}, only pending/failed can be retried'},
                 status=400
             )
+        if promotion.workflow_id:
+            return JsonResponse({'error': 'This promotion belongs to a workflow. Submit it again through the promotion dialog.'}, status=409)
+        dependency_error = _promotion_dependency_response(request, {}, {
+            'kind': 'build', 'id': promotion.build_id, 'target_repo_id': promotion.target_repo_id,
+            'promotion_id': promotion.pk,
+        }, check_targets=False)
+        if dependency_error is not None:
+            return dependency_error
         promotion.status = 'pending'
         promotion.error_message = ''
         promotion.save(update_fields=['status', 'error_message'])
@@ -1186,19 +1216,9 @@ class BstPromoteView(LoginRequiredMixin, View):
                 {'error': f'Cannot promote to {target_repo.name}: prerequisites not met or already promoted'},
                 status=400,
             )
-        try:
-            promo = BstPromotion.objects.create(
-                build=build,
-                bst_source=build.bst_source,
-                target_repo=target_repo,
-                status='pending',
-                promoted_by=request.user,
-            )
-        except Exception as e:
-            return JsonResponse({'error': str(e)}, status=400)
-        from apps.flatpak.tasks import promote_bst_task
-        promote_bst_task.delay(promo.id)
-        return JsonResponse({'status': 'ok', 'promotion_id': promo.id})
+        return _promotion_dependency_response(request, data, {
+            'kind': 'bst', 'id': build.pk, 'target_repo_id': target_repo_id,
+        }, queue=True)
 
 
 class ExternalRefPromoteView(LoginRequiredMixin, View):
@@ -1208,8 +1228,6 @@ class ExternalRefPromoteView(LoginRequiredMixin, View):
         if not _has_scoped_permission(request.user, 'published_builds', 'promotion', 'externals', 'promote'):
             raise PermissionDenied()
         import json
-        from apps.flatpak.tasks import promote_external_ref_task
-
         ext = get_object_or_404(
             _scope_published_queryset(ExternalRef.objects.all(), request.user, 'promotion', 'externals', 'promote'),
             pk=pk,
@@ -1261,15 +1279,10 @@ class ExternalRefPromoteView(LoginRequiredMixin, View):
                 status=400,
             )
 
-        promo = ExternalRefPromotion.objects.create(
-            external_ref=ext,
-            external_ref_version=current_ver,
-            target_repo=target_repo,
-            status='pending',
-            promoted_by=request.user,
-        )
-        promote_external_ref_task.delay(promo.id)
-        return JsonResponse({'status': 'ok', 'promotion_id': promo.id})
+        return _promotion_dependency_response(request, data, {
+            'kind': 'external', 'id': ext.pk, 'target_repo_id': target_repo.pk,
+            'external_ref_version_id': current_ver.pk if current_ver else None,
+        }, queue=True)
 
 
 class ExternalRefPromotionRetryView(LoginRequiredMixin, View):
@@ -1285,6 +1298,14 @@ class ExternalRefPromotionRetryView(LoginRequiredMixin, View):
             ),
             pk=pk,
         )
+        if promo.workflow_id:
+            return JsonResponse({'error': 'This promotion belongs to a workflow. Submit it again through the promotion dialog.'}, status=409)
+        dependency_error = _promotion_dependency_response(request, {}, {
+            'kind': 'external', 'id': promo.external_ref_id, 'target_repo_id': promo.target_repo_id,
+            'external_ref_version_id': promo.external_ref_version_id, 'promotion_id': promo.pk,
+        }, check_targets=False)
+        if dependency_error is not None:
+            return dependency_error
         promo.status = 'pending'
         promo.error_message = ''
         promo.completed_at = None
@@ -1345,6 +1366,14 @@ class BstPromotionRetryView(LoginRequiredMixin, View):
                 {'error': f'Promotion is {promo.status}, only pending/failed can be retried'},
                 status=400,
             )
+        if promo.workflow_id:
+            return JsonResponse({'error': 'This promotion belongs to a workflow. Submit it again through the promotion dialog.'}, status=409)
+        dependency_error = _promotion_dependency_response(request, {}, {
+            'kind': 'bst', 'id': promo.build_id, 'target_repo_id': promo.target_repo_id,
+            'promotion_id': promo.pk,
+        }, check_targets=False)
+        if dependency_error is not None:
+            return dependency_error
         promo.status = 'pending'
         promo.error_message = ''
         promo.save(update_fields=['status', 'error_message'])
@@ -3106,7 +3135,7 @@ def serve_repository(request, repo_path):
 # ExternalRef views
 # ---------------------------------------------------------------------------
 
-def external_create_organisation_context(user):
+def external_create_organisation_context(user) -> dict:
     allowed = user.permission_organisation_ids('externals', 'create')
     if allowed is None:
         return {'external_create_requires_organisation': False}

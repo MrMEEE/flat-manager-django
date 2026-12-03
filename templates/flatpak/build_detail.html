@@ -636,17 +636,9 @@
             `Promote this build to <strong>${repoName}</strong>?`,
             'Promote', 'btn-primary',
             async () => {
-                try {
-                    const resp = await fetch(`/builds/${buildPk}/promote/`, {
-                        method: 'POST',
-                        headers: {'X-CSRFToken': '{{ csrf_token }}', 'Content-Type': 'application/json'},
-                        credentials: 'same-origin',
-                        body: JSON.stringify({target_repo_id: repoId})
-                    });
-                    const data = await safeJson(resp);
-                    if (resp.ok) { refreshPromotions(); }
-                    else { showError('Promotion Failed', data.error || resp.statusText || 'Unknown error'); }
-                } catch (e) { showError('Promotion Error', e.message); }
+                if (await runPromotionWorkflow([{kind: 'build', id: buildPk, target_repo_id: repoId}])) {
+                    refreshPromotions();
+                }
             }
         );
     }

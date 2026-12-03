@@ -1952,22 +1952,6 @@ def _dependency_type_from_ref(full_ref):
     return 'Runtime'
 
 
-def _is_runtime_relevant_external_ref(full_ref):
-    """Return True for refs needed to run an imported external.
-
-    For imported apps/runtimes we want runtime-side requirements only.
-    SDKs and SDK extensions are build-time dependencies and should not be
-    surfaced under External dependencies or Missing Dependencies.
-    """
-    parts = full_ref.split('/')
-    app_id = parts[1] if len(parts) >= 2 else parts[0]
-    if '.Sdk.Extension.' in app_id:
-        return False
-    if app_id.endswith('.Sdk') or '.Sdk.' in app_id:
-        return False
-    return True
-
-
 def _normalise_runtime_ref(value, fallback_arch='x86_64', fallback_branch='stable'):
     """Normalise metadata dependency value to runtime/<id>/<arch>/<branch>."""
     raw = (value or '').strip()
@@ -1994,7 +1978,7 @@ def _normalise_runtime_ref(value, fallback_arch='x86_64', fallback_branch='stabl
 
 
 def _extract_dependency_refs_from_metadata(metadata, current_ref):
-    """Parse flatpak metadata output and return normalised dependency refs."""
+    """Return runtime requirements, excluding build-only sdk/base metadata."""
     refs = []
     kv = {}
     section = ''
@@ -2016,21 +2000,16 @@ def _extract_dependency_refs_from_metadata(metadata, current_ref):
     ref_branch = ref_parts[3] if len(ref_parts) >= 4 else 'stable'
 
     runtime_val = kv.get('application.runtime', '')
-    base_val = kv.get('application.base', '')
 
     runtime_full = _normalise_runtime_ref(runtime_val, fallback_arch=ref_arch, fallback_branch=ref_branch)
     if runtime_full:
         refs.append(runtime_full)
 
-    base_full = _normalise_runtime_ref(base_val, fallback_arch=ref_arch, fallback_branch=ref_branch)
-    if base_full:
-        refs.append(base_full)
-
     # De-duplicate while preserving order
     unique_refs = []
     seen = set()
     for ref in refs:
-        if not ref or ref in seen or not _is_runtime_relevant_external_ref(ref):
+        if not ref or ref in seen:
             continue
         seen.add(ref)
         unique_refs.append(ref)
@@ -3881,7 +3860,28 @@ def prune_orphaned_refs_task(task_id, items):
 
 
 @shared_task
-def promote_build_task(promotion_id):
+def promotion_workflow_task(workflow_id):
+    from apps.flatpak.utils.promotion_execution import execute_workflow
+    execute_workflow(workflow_id)
+
+
+def _check_legacy_promotion_dependencies(promotion, kind):
+    if promotion.workflow_id:
+        return
+    from apps.flatpak.utils.promotion_dependencies import DependencyCheckError, enforce_dependencies
+    if promotion.promoted_by is None:
+        raise DependencyCheckError('Promotion has no actor; resubmit through the promotion dialog.')
+    item = dict(
+        kind=kind, id=promotion.external_ref_id if kind == 'external' else promotion.build_id,
+        target_repo_id=promotion.target_repo_id, promotion_id=promotion.pk,
+    )
+    if kind == 'external':
+        item['external_ref_version_id'] = promotion.external_ref_version_id
+    enforce_dependencies(promotion.promoted_by, item, check_targets=False)
+
+
+@shared_task
+def promote_build_task(promotion_id, workflow_id=None):
     """
     Celery task that promotes a published build to a child repository.
     Always pulls from build-repo to avoid OSTree collection-ID binding
@@ -3895,6 +3895,10 @@ def promote_build_task(promotion_id):
             'build', 'package', 'target_repo', 'target_repo__gpg_key'
         ).get(id=promotion_id)
 
+        if promotion.workflow_id and promotion.workflow_id != workflow_id:
+            logger.warning('Promotion %s is controlled by workflow %s', promotion_id, promotion.workflow_id)
+            return
+        _check_legacy_promotion_dependencies(promotion, 'build')
         promotion.status = 'promoting'
         promotion.save()
         send_promotion_status_update(promotion)
@@ -3909,15 +3913,25 @@ def promote_build_task(promotion_id):
         if not os.path.exists(os.path.join(target_repo_path, 'config')):
             raise FileNotFoundError(f"Target repository '{target_repo.name}' not found on disk")
 
-        ref_name = f'app/{package.package_id}/{package.arch}/{package.branch}'
+        from apps.flatpak.utils.promotion_dependencies import build_ref, read_metadata
+        commit = promotion.build.commit_hash
+        if not commit:
+            raise ValueError('Published build has no recorded OSTree commit.')
+        ref_name = build_ref(promotion.build, read_metadata(build_repo_path, commit))
         logger.info(f"Promoting {ref_name} from build-repo to {target_repo.name}")
 
         pull_result = subprocess.run(
-            ['ostree', 'pull-local', f'--repo={target_repo_path}', build_repo_path, ref_name],
+            ['ostree', 'pull-local', f'--repo={target_repo_path}', build_repo_path, commit],
             capture_output=True, text=True, timeout=300
         )
         if pull_result.returncode != 0:
             raise RuntimeError(f"ostree pull-local failed: {pull_result.stderr.strip()}")
+        create_ref = subprocess.run(
+            ['ostree', 'refs', f'--repo={target_repo_path}', '--force', f'--create={ref_name}', commit],
+            capture_output=True, text=True, timeout=30,
+        )
+        if create_ref.returncode:
+            raise RuntimeError(f"Cannot create promoted ref {ref_name}: {create_ref.stderr.strip()}")
 
         # Update repository metadata. Skip delta generation: existing deltas for
         # other refs in the repo are still valid, and regenerating all deltas on
@@ -3987,7 +4001,7 @@ def send_external_ref_promotion_status_update(promotion):
 
 
 @shared_task
-def promote_external_ref_task(external_promotion_id):
+def promote_external_ref_task(external_promotion_id, workflow_id=None):
     """
     Promote a published ExternalRef from build-repo to a child repository.
     """
@@ -3999,6 +4013,10 @@ def promote_external_ref_task(external_promotion_id):
             'external_ref', 'external_ref_version', 'target_repo', 'target_repo__gpg_key'
         ).get(id=external_promotion_id)
 
+        if promotion.workflow_id and promotion.workflow_id != workflow_id:
+            logger.warning('External promotion %s is controlled by workflow %s', external_promotion_id, promotion.workflow_id)
+            return
+        _check_legacy_promotion_dependencies(promotion, 'external')
         promotion.status = 'promoting'
         promotion.save()
         send_external_ref_promotion_status_update(promotion)
@@ -4075,7 +4093,7 @@ def promote_external_ref_task(external_promotion_id):
 
 
 @shared_task
-def promote_bst_task(bst_promotion_id):
+def promote_bst_task(bst_promotion_id, workflow_id=None):
     """
     Copy all refs from build-repo to a child repository for a BST build.
     Uses flatpak build-commit-from so metadata is correctly rewritten.
@@ -4088,6 +4106,10 @@ def promote_bst_task(bst_promotion_id):
             'build', 'bst_source', 'target_repo', 'target_repo__gpg_key'
         ).get(id=bst_promotion_id)
 
+        if promo.workflow_id and promo.workflow_id != workflow_id:
+            logger.warning('BST promotion %s is controlled by workflow %s', bst_promotion_id, promo.workflow_id)
+            return
+        _check_legacy_promotion_dependencies(promo, 'bst')
         promo.status = 'promoting'
         promo.save()
         send_bst_promotion_status_update(promo)
@@ -5026,6 +5048,7 @@ def retry_pending_promotions():
         stale_cutoff = timezone.now() - timedelta(minutes=timeout_minutes)
         stale = Promotion.objects.filter(
             status__in=['pending', 'promoting'],
+            workflow__isnull=True,
             created_at__lt=stale_cutoff,
         ).select_related('package')
         for promotion in stale:
@@ -5043,7 +5066,7 @@ def retry_pending_promotions():
             expired_count += 1
 
     # Re-queue any remaining (non-stale) pending promotions
-    pending = Promotion.objects.filter(status='pending').select_related('build', 'package')
+    pending = Promotion.objects.filter(status='pending', workflow__isnull=True).select_related('build', 'package')
     queued_count = 0
     for promotion in pending:
         logger.info(

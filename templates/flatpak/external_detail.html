@@ -422,25 +422,13 @@ function promoteExternalVersion(versionPk, repoPk, repoName, shortCommit) {
         'Promote External Version',
         `Promote version <strong>${shortCommit}</strong> to <strong>${repoName}</strong>?`,
         'Promote',
-        function () {
-            fetch(PROMOTE_URL, {
-                method: 'POST',
-                headers: {'X-CSRFToken': CSRF_TOKEN, 'Content-Type': 'application/json'},
-                credentials: 'same-origin',
-                body: JSON.stringify({
-                    target_repo_id: repoPk,
-                    external_ref_version_id: versionPk,
-                }),
-            })
-            .then(r => r.json().then(d => ({ok: r.ok, data: d})).catch(() => ({ok: r.ok, data: {}})))
-            .then(({ok, data}) => {
-                if (!ok) {
-                    showErrorModal('Promote Failed', data.error || 'Unknown error');
-                    return;
-                }
+        async function () {
+            if (await runPromotionWorkflow([{
+                kind: 'external', id: {{ ext.pk }}, target_repo_id: repoPk,
+                external_ref_version_id: versionPk,
+            }])) {
                 window.location.href = "{% url 'flatpak:promotion_list' %}";
-            })
-            .catch(err => showErrorModal('Promote Error', String(err)));
+            }
         }
     );
 }

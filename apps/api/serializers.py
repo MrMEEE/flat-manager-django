@@ -179,6 +179,10 @@ class TokenSerializer(serializers.ModelSerializer):
 class PromotionRequestSerializer(serializers.Serializer):
     target_repo_id = serializers.IntegerField(min_value=1)
     external_ref_version_id = serializers.IntegerField(min_value=1, required=False)
+    allow_missing_dependencies = serializers.BooleanField(default=False)
+    accepted_repository_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1), default=list,
+    )
 
 
 class ExternalRefVersionSerializer(serializers.ModelSerializer):

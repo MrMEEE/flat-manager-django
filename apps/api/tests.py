@@ -357,7 +357,7 @@ class TokenWorkflowTests(TestCase):
         self.target.parent_repos.add(self.source)
         self.package = Package.objects.create(
             repository=self.source, package_id='org.example.App', package_name='App')
-        self.build = Build.objects.create(package=self.package, build_number=1, status='published')
+        self.build = Build.objects.create(package=self.package, build_number=1, status='published', commit_hash='d' * 64)
         self.remote = FlatpakRemote.objects.create(name='upstream', url='https://example.com/repo')
         self.external = ExternalRef.objects.create(
             repository=self.source, remote=self.remote,
@@ -365,6 +365,13 @@ class TokenWorkflowTests(TestCase):
         self.version = ExternalRefVersion.objects.create(
             external_ref=self.external, ref=self.external.ref,
             commit_hash='a' * 64, status='published')
+        for patcher in (
+            patch('apps.flatpak.utils.promotion_dependencies.read_refs', return_value=set()),
+            patch('apps.flatpak.utils.promotion_dependencies.read_metadata', return_value='[Application]\nname=org.example.App\n'),
+            patch('apps.flatpak.tasks.promotion_workflow_task.delay'),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     @patch('apps.flatpak.tasks.pull_external_ref_task.delay')
     def test_external_definitions_can_be_created_and_edited(self, task):
@@ -430,7 +437,7 @@ class TokenWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 202, response.content)
         task.assert_called_once_with(self.external.pk)
 
-    @patch('apps.flatpak.tasks.promote_build_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_promote_build_with_token(self, task):
         response = self.client.post(
             f'/api/builds/{self.build.pk}/promote/',
@@ -440,9 +447,9 @@ class TokenWorkflowTests(TestCase):
         self.assertEqual(promotion.build, self.build)
         self.assertEqual(promotion.target_repo, self.target)
         self.assertEqual(promotion.promoted_by, self.user)
-        task.assert_called_once_with(promotion.pk)
+        task.assert_called_once_with(response.json()['workflow_id'])
 
-    @patch('apps.flatpak.tasks.promote_external_ref_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_promote_external_version_with_token(self, task):
         response = self.client.post(
             f'/api/external-refs/{self.external.pk}/promote/',
@@ -452,7 +459,7 @@ class TokenWorkflowTests(TestCase):
         promotion = ExternalRefPromotion.objects.get(pk=response.json()['promotion_id'])
         self.assertEqual(promotion.external_ref_version, self.version)
         self.assertEqual(promotion.promoted_by, self.user)
-        task.assert_called_once_with(promotion.pk)
+        task.assert_called_once_with(response.json()['workflow_id'])
 
     def test_available_promotions_list_only_currently_eligible_items(self):
         response = self.client.get('/api/promotions/available/')
@@ -535,7 +542,7 @@ class TokenWorkflowTests(TestCase):
         self.assertFalse(Promotion.objects.exists())
         self.assertFalse(ExternalRefPromotion.objects.exists())
 
-    @patch('apps.flatpak.tasks.promote_build_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_build_promotion_validates_state_target_and_duplicates(self, task):
         path = f'/api/builds/{self.build.pk}/promote/'
         for payload in ({}, {'target_repo_id': 'bad'}, {'target_repo_id': []},
@@ -557,7 +564,7 @@ class TokenWorkflowTests(TestCase):
         self.assertEqual(Promotion.objects.count(), 1)
         self.assertEqual(task.call_count, 1)
 
-    @patch('apps.flatpak.tasks.promote_build_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_build_promotion_enforces_parent_chain(self, task):
         downstream = Repository.objects.create(name='downstream')
         downstream.parent_repos.add(self.target)
@@ -570,7 +577,7 @@ class TokenWorkflowTests(TestCase):
         self.assertEqual(self.client.post(
             path, {'target_repo_id': downstream.pk}, format='json').status_code, 202)
 
-    @patch('apps.flatpak.tasks.promote_build_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_failed_build_promotion_can_be_queued_again(self, task):
         promotion = Promotion.objects.create(
             build=self.build, package=self.package, target_repo=self.target,
@@ -583,7 +590,7 @@ class TokenWorkflowTests(TestCase):
         promotion.refresh_from_db()
         self.assertEqual(promotion.status, 'pending')
         self.assertEqual(promotion.error_message, '')
-        task.assert_called_once_with(promotion.pk)
+        task.assert_called_once_with(response.json()['workflow_id'])
 
     @patch('apps.flatpak.tasks.promote_external_ref_task.delay')
     def test_external_promotion_requires_published_version_of_same_ref(self, task):
@@ -607,7 +614,7 @@ class TokenWorkflowTests(TestCase):
         task.assert_not_called()
         self.assertFalse(ExternalRefPromotion.objects.exists())
 
-    @patch('apps.flatpak.tasks.promote_external_ref_task.delay')
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
     def test_external_promotion_defaults_to_latest_published_version(self, task):
         latest = ExternalRefVersion.objects.create(
             external_ref=self.external, ref=self.external.ref,
@@ -694,6 +701,15 @@ class TokenWorkflowTests(TestCase):
             task.assert_not_called()
         self.package.organisations.add(organisation)
         self.external.organisations.add(organisation)
+        response = self.client.post(
+            f'/api/builds/{self.build.pk}/promote/', {'target_repo_id': self.target.pk}, format='json')
+        self.assertEqual(response.status_code, 403, response.content)
+        self.target.organisations.add(organisation)
+        self.source.organisations.add(organisation)
+        PermissionGrant.objects.create(
+            user=user, resource='repositories', action='read',
+            granted=True, organisation=organisation,
+        )
         response = self.client.post(
             f'/api/builds/{self.build.pk}/promote/', {'target_repo_id': self.target.pk}, format='json')
         self.assertEqual(response.status_code, 202, response.content)
@@ -901,11 +917,13 @@ class ExpandedTokenAPITests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         task.assert_called_once_with(source.pk, force_rebuild=True)
 
-    @patch('apps.flatpak.tasks.promote_bst_task.delay')
-    def test_bst_promotion(self, task):
+    @patch('apps.flatpak.utils.promotion_dependencies.read_metadata', return_value='[Application]\nname=org.example.BST\n')
+    @patch('apps.flatpak.utils.promotion_dependencies.read_refs', return_value=set())
+    @patch('apps.flatpak.tasks.promotion_workflow_task.delay')
+    def test_bst_promotion(self, task, refs, metadata):
         from apps.flatpak.models import BuildStreamSource, BstPromotion
-        source = BuildStreamSource.objects.create(name='BST', repository=self.repo)
-        build = Build.objects.create(bst_source=source, build_number=1, status='published')
+        source = BuildStreamSource.objects.create(name='BST', repository=self.repo, produced_refs='app/org.example.BST/x86_64/stable')
+        build = Build.objects.create(bst_source=source, build_number=1, status='published', commit_hash='e' * 64)
         target = Repository.objects.create(name='target')
         target.parent_repos.add(self.repo)
         response = self.client.post(f'/api/builds/{build.pk}/bst-promote/', {
@@ -913,7 +931,7 @@ class ExpandedTokenAPITests(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 200, response.content)
         promotion = BstPromotion.objects.get(pk=response.json()['promotion_id'])
-        task.assert_called_once_with(promotion.pk)
+        task.assert_called_once_with(response.json()['workflow_id'])
 
     @patch('apps.flatpak.tasks.commit_package_task.delay')
     @patch('apps.flatpak.utils.ostree.update_repo_metadata')

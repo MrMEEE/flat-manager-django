@@ -1,0 +1,282 @@
+<div class="modal fade" id="promotionDependencyModal" tabindex="-1" aria-labelledby="promotionDependencyTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="promotionDependencyTitle">Promotion dependencies</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p>The following runtime dependencies are missing from the destination and are not included in this promotion batch.</p>
+                <div id="promotionDependencyList"></div>
+                <div id="promotionImportRoots" class="mt-3"></div>
+                <div class="alert alert-warning mt-3">
+                    Accepting another repository makes it a runtime dependency of the destination.
+                    Clients must enable that repository too. Parents and children do not count as substitutes for content in the destination.
+                </div>
+                <div id="promotionDependencyError" class="alert alert-danger d-none"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel promotion</button>
+                <button type="button" class="btn btn-outline-primary" id="promotionAcceptRepositories">Accept repository dependencies</button>
+                <button type="button" class="btn btn-primary" id="promotionImportDependencies">Import dependencies and promote</button>
+                <button type="button" class="btn btn-outline-warning" id="promotionIgnoreDependencies">Continue without dependencies</button>
+            </div>
+        </div>
+    </div>
+</div>
+<div class="modal fade" id="promotionWorkflowModal" tabindex="-1" aria-labelledby="promotionWorkflowTitle" aria-hidden="true" data-bs-backdrop="static">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="promotionWorkflowTitle">Promotion progress</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div id="promotionWorkflowStatus" class="mb-3" role="status">Checking dependencies…</div>
+                <div id="promotionWorkflowSteps"></div>
+                <div id="promotionWorkflowError" class="alert alert-danger d-none"></div>
+            </div>
+            <div class="modal-footer">
+                <small class="text-muted me-auto">Closing this dialog does not cancel queued operations.</small>
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+<script>
+(function () {
+    let busy = false;
+    const dependencyElement = document.getElementById('promotionDependencyModal');
+    const progressElement = document.getElementById('promotionWorkflowModal');
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    async function post(url, data) {
+        const response = await fetch(url, {
+            method: 'POST', credentials: 'same-origin',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': '{{ csrf_token }}'},
+            body: JSON.stringify(data),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Promotion request failed.');
+        return result;
+    }
+
+    function choosePolicy(plan) {
+        const list = document.getElementById('promotionDependencyList');
+        list.replaceChildren();
+        for (const dependency of plan.missing_dependencies) {
+            const row = document.createElement('div');
+            row.className = 'border-bottom py-2';
+            const title = document.createElement('code');
+            title.textContent = dependency.ref + ' → ' + dependency.target_repo_name;
+            row.appendChild(title);
+            const availability = document.createElement('div');
+            availability.className = 'small text-muted';
+            availability.textContent = 'Upstream: ' + (dependency.upstream.map(r => r.name).join(', ') || 'not available');
+            row.appendChild(availability);
+            for (const repo of dependency.repositories) {
+                const label = document.createElement('label');
+                label.className = 'd-block small mt-1';
+                if (!repo.related) {
+                    const checkbox = document.createElement('input');
+                    checkbox.type = 'checkbox';
+                    checkbox.className = 'form-check-input me-2 promotion-dependency-repo';
+                    checkbox.value = repo.id;
+                    label.appendChild(checkbox);
+                }
+                label.appendChild(document.createTextNode(
+                    'Available in ' + repo.name + (repo.related ? ' (parent/child; must be copied into the destination)' : ' — accept as a repository dependency')
+                ));
+                row.appendChild(label);
+            }
+            list.appendChild(row);
+        }
+        const roots = document.getElementById('promotionImportRoots');
+        roots.replaceChildren();
+        for (const [sourceId, candidates] of Object.entries(plan.import_roots)) {
+            const label = document.createElement('label');
+            label.className = 'form-label d-block';
+            const sourceItem = plan.items.find(item => String(item.source_repo_id) === sourceId);
+            label.textContent = 'Highest parent for source repository ' + sourceItem.source_repo_name;
+            const select = document.createElement('select');
+            select.className = 'form-select promotion-import-root mb-2';
+            select.dataset.sourceId = sourceId;
+            for (const root of candidates) select.add(new Option(root.name, root.id));
+            if (candidates.length > 1) {
+                select.add(new Option('Choose an import root…', ''), 0);
+                select.value = '';
+            }
+            roots.append(label, select);
+        }
+        if (plan.import_organisation_required) {
+            const label = document.createElement('label');
+            label.className = 'form-label d-block';
+            label.textContent = 'Organisation responsible for imported dependencies';
+            const select = document.createElement('select');
+            select.id = 'promotionImportOrganisation';
+            select.className = 'form-select';
+            select.add(new Option('Choose an organisation…', ''));
+            for (const organisation of plan.import_organisations) select.add(new Option(organisation.name, organisation.id));
+            select.value = plan.default_organisation_id || '';
+            roots.append(label, select);
+        }
+        const importButton = document.getElementById('promotionImportDependencies');
+        importButton.classList.toggle('d-none', !plan.missing_dependencies.every(
+            dep => dep.upstream.length || dep.repositories.length
+        ));
+        importButton.disabled = !plan.can_import;
+        const acceptButton = document.getElementById('promotionAcceptRepositories');
+        acceptButton.classList.toggle('d-none', !plan.missing_dependencies.some(
+            dep => dep.repositories.some(repo => !repo.related)
+        ));
+        document.getElementById('promotionDependencyError').classList.add('d-none');
+        return new Promise(resolve => {
+            let chosen = null;
+            const modal = bootstrap.Modal.getOrCreateInstance(dependencyElement);
+            dependencyElement.addEventListener('hidden.bs.modal', () => resolve(chosen), {once: true});
+            function selectPolicy(policy) {
+                const accepted = Array.from(list.querySelectorAll('.promotion-dependency-repo:checked')).map(c => Number(c.value));
+                const rootSelections = {};
+                for (const select of roots.querySelectorAll('.promotion-import-root')) rootSelections[select.dataset.sourceId] = Number(select.value);
+                const organisation = document.getElementById('promotionImportOrganisation');
+                if (policy === 'accept' && !plan.missing_dependencies.every(
+                    dep => dep.repositories.some(repo => !repo.related && accepted.includes(repo.id))
+                )) {
+                    const error = document.getElementById('promotionDependencyError');
+                    error.textContent = 'Accept an unrelated provider for every missing dependency, or choose import or continue without dependencies.';
+                    error.classList.remove('d-none');
+                    return;
+                }
+                if (policy === 'import' && Object.values(rootSelections).some(id => !id)) {
+                    const error = document.getElementById('promotionDependencyError');
+                    error.textContent = 'Choose a highest parent for each source repository.';
+                    error.classList.remove('d-none');
+                    return;
+                }
+                if (policy === 'import' && organisation && !organisation.value) {
+                    const error = document.getElementById('promotionDependencyError');
+                    error.textContent = 'Choose an organisation for the imported dependencies.';
+                    error.classList.remove('d-none');
+                    return;
+                }
+                chosen = {dependency_policy: policy, accepted_repository_ids: accepted, import_roots: rootSelections,
+                    organisation_id: organisation ? Number(organisation.value) : null};
+                modal.hide();
+            }
+            acceptButton.onclick = () => selectPolicy('accept');
+            importButton.onclick = () => selectPolicy('import');
+            document.getElementById('promotionIgnoreDependencies').onclick = () => selectPolicy('ignore');
+            modal.show();
+        });
+    }
+
+    async function showProgress() {
+        if (progressElement.classList.contains('show')) return;
+        if (progressElement.style.display === 'block') {
+            await new Promise(resolve => progressElement.addEventListener('hidden.bs.modal', resolve, {once: true}));
+        }
+        await new Promise(resolve => {
+            progressElement.addEventListener('shown.bs.modal', resolve, {once: true});
+            bootstrap.Modal.getOrCreateInstance(progressElement).show();
+        });
+    }
+
+    async function trackWorkflow(result) {
+        while (true) {
+            renderProgress(result);
+            if (result.status === 'failed' || result.status === 'completed') {
+                sessionStorage.removeItem('flatmanPromotionWorkflow');
+                return result.status === 'completed';
+            }
+            await delay(2000);
+            result = await readWorkflow(result.id);
+        }
+    }
+
+    async function readWorkflow(id) {
+        const response = await fetch('/promotions/workflows/' + id + '/', {credentials: 'same-origin'});
+        if (response.status === 403 || response.status === 404) sessionStorage.removeItem('flatmanPromotionWorkflow');
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Cannot read promotion progress.');
+        return result;
+    }
+
+    function renderProgress(result) {
+        document.getElementById('promotionWorkflowStatus').textContent = 'Workflow #' + result.id + ': ' + result.status;
+        const steps = document.getElementById('promotionWorkflowSteps');
+        steps.replaceChildren();
+        for (const step of result.steps) {
+            const label = document.createElement('div');
+            label.className = 'small mb-1';
+            label.textContent = step.label + ' — ' + step.status;
+            const progress = document.createElement('div');
+            progress.className = 'progress mb-3';
+            const bar = document.createElement('div');
+            bar.className = 'progress-bar';
+            if (step.status === 'running') bar.classList.add('progress-bar-striped', 'progress-bar-animated');
+            if (step.status === 'failed') bar.classList.add('bg-danger');
+            if (step.status === 'completed') bar.classList.add('bg-success');
+            bar.style.width = '100%';
+            bar.setAttribute('role', 'progressbar');
+            bar.setAttribute('aria-label', step.label + ': ' + step.status);
+            progress.appendChild(bar);
+            steps.append(label, progress);
+        }
+        if (result.error) {
+            const error = document.getElementById('promotionWorkflowError');
+            error.textContent = result.error;
+            error.classList.remove('d-none');
+        }
+    }
+
+    window.runPromotionWorkflow = async function (items) {
+        if (busy) return false;
+        busy = true;
+        const progress = bootstrap.Modal.getOrCreateInstance(progressElement);
+        document.getElementById('promotionWorkflowSteps').replaceChildren();
+        document.getElementById('promotionWorkflowError').classList.add('d-none');
+        document.getElementById('promotionWorkflowStatus').textContent = 'Checking dependencies and upstream availability…';
+        try {
+            await showProgress();
+            const plan = await post('{% url "flatpak:promotion_dependency_check" %}', {items});
+            let options = {dependency_policy: 'require'};
+            if (plan.missing_dependencies.length) {
+                if (progressElement.classList.contains('show')) {
+                    await new Promise(resolve => {
+                        progressElement.addEventListener('hidden.bs.modal', resolve, {once: true});
+                        progress.hide();
+                    });
+                }
+                options = await choosePolicy(plan);
+                if (!options) return false;
+                progress.show();
+            }
+            const result = await post('{% url "flatpak:promotion_workflow" %}', {items, ...options});
+            sessionStorage.setItem('flatmanPromotionWorkflow', result.id);
+            return await trackWorkflow(result);
+        } catch (error) {
+            document.getElementById('promotionWorkflowError').textContent = error.message;
+            document.getElementById('promotionWorkflowError').classList.remove('d-none');
+            document.getElementById('promotionWorkflowStatus').textContent = 'Promotion stopped.';
+            progress.show();
+            return false;
+        } finally {
+            busy = false;
+        }
+    };
+    document.addEventListener('DOMContentLoaded', async () => {
+        const id = sessionStorage.getItem('flatmanPromotionWorkflow');
+        if (!id || !/^\d+$/.test(id) || busy) return;
+        busy = true;
+        try {
+            await showProgress();
+            await trackWorkflow(await readWorkflow(id));
+        } catch (error) {
+            document.getElementById('promotionWorkflowError').textContent = error.message;
+            document.getElementById('promotionWorkflowError').classList.remove('d-none');
+        } finally {
+            busy = false;
+        }
+    });
+})();
+</script>

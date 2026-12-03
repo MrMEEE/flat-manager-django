@@ -5,6 +5,9 @@
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-4">
     <h2><i class="bi bi-arrow-up-right-circle"></i> Published Builds</h2>
+    {% if can_promote_builds or can_promote_buildstreams or can_promote_externals %}
+    <button class="btn btn-outline-primary" onclick="bulkPromoteContent()">Promote selected content together</button>
+    {% endif %}
 </div>
 
 <div class="card mb-3">
@@ -1620,32 +1623,15 @@ function confirmExternalUnpublish(externalPk, versionPk, refName, repoName, hash
     );
 }
 
-async function _doPromote(buildPk, repoId) {
-    return fetch('/builds/' + buildPk + '/promote/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf },
-        credentials: 'same-origin',
-        body: JSON.stringify({ target_repo_id: repoId })
-    });
-}
-
 function promoteFromList(buildPk, repoId, repoName, pkgName) {
     showDeleteConfirm(
         'Promote Build',
         `<p>Promote <strong>${pkgName}</strong> to <strong>${repoName}</strong>?</p>`,
         'Promote',
         async function () {
-            var row = document.getElementById('promote-row-' + buildPk);
-            if (row) { row.style.opacity = '0.4'; row.querySelectorAll('button, input[type=checkbox]').forEach(function(b){b.disabled=true;}); }
-            try {
-                const r = await _doPromote(buildPk, repoId);
-                const d = await r.json();
-                if (r.ok) {
-                    // AJAX-reload the results table so the WebSocket connection stays alive.
-                    // The WS will then deliver the final status update without being interrupted.
-                    window._reloadPromotionsTable();
-                } else { showErrorModal('Promote Failed', d.error || r.statusText); }
-            } catch (e) { showErrorModal('Promote Error', e.message); }
+            if (await runPromotionWorkflow([{kind: 'build', id: buildPk, target_repo_id: repoId}])) {
+                window._reloadPromotionsTable();
+            }
         }
     );
 }
@@ -1711,26 +1697,35 @@ async function bulkPromote() {
     _showBulkPromoteModal('Promote ' + selected.length + ' Build' + (selected.length > 1 ? 's' : ''),
         summary, commonTargets,
         async function (repoId, repoName) {
-            selected.forEach(function (c) {
-                var row = document.getElementById('promote-row-' + c.value);
-                if (row) { row.style.opacity = '0.4'; row.querySelectorAll('button, input[type=checkbox]').forEach(function (b) { b.disabled = true; }); }
-            });
-            var errors = [];
-            for (var i = 0; i < selected.length; i++) {
-                try {
-                    var r = await _doPromote(parseInt(selected[i].value, 10), repoId);
-                    if (!r.ok) {
-                        var d = await r.json().catch(function () { return {}; });
-                        errors.push((d.error || r.statusText) + ' (' + repoName + ')');
-                    }
-                } catch (e) { errors.push(e.message); }
+            if (await runPromotionWorkflow(selected.map(c => ({
+                kind: 'build', id: Number(c.value), target_repo_id: repoId,
+            })))) {
+                window._reloadPromotionsTable();
             }
-            if (errors.length) {
-                showErrorModal('Promote Errors', errors.map(function (e) { return '<div>' + e + '</div>'; }).join(''));
-            }
-            window._reloadPromotionsTable();
         }
     );
+}
+
+function bulkPromoteContent() {
+    const selected = Array.from(document.querySelectorAll('.promote-chk:checked, .ext-promote-chk:checked, .bst-promote-chk:checked'));
+    if (!selected.length) {
+        showErrorModal('Nothing Selected', 'Select published builds or External versions to promote together.');
+        return;
+    }
+    const sets = selected.map(c => new Set(JSON.parse(c.dataset.targets || '[]').map(t => t.id)));
+    const targets = JSON.parse(selected[0].dataset.targets || '[]').filter(t => sets.every(s => s.has(t.id)));
+    if (!targets.length) {
+        showErrorModal('No Common Target', 'The selected content has no common promotion destination.');
+        return;
+    }
+    _showBulkPromoteModal('Promote selected content', selected.length + ' items will be checked together.', targets, async repoId => {
+        const items = selected.map(c => ({
+            kind: c.classList.contains('ext-promote-chk') ? 'external' : c.classList.contains('bst-promote-chk') ? 'bst' : 'build',
+            id: Number(c.value), target_repo_id: repoId,
+            external_ref_version_id: c.dataset.versionPk ? Number(c.dataset.versionPk) : null,
+        }));
+        if (await runPromotionWorkflow(items)) window._reloadPromotionsTable();
+    });
 }
 
 async function bulkBstPromote() {
@@ -1756,25 +1751,11 @@ async function bulkBstPromote() {
 
     _showBulkPromoteModal('Promote BST Builds', summary, commonTargets,
         async function (repoId, repoName) {
-            var errors = [];
-            for (var i = 0; i < selected.length; i++) {
-                try {
-                    var r = await fetch('/builds/' + selected[i].value + '/bst-promote/', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf },
-                        body: JSON.stringify({ target_repo_id: repoId }),
-                        credentials: 'same-origin'
-                    });
-                    if (!r.ok) {
-                        var d = await r.json().catch(function () { return {}; });
-                        errors.push((d.error || r.statusText) + ' (' + repoName + ')');
-                    }
-                } catch (e) { errors.push(e.message); }
+            if (await runPromotionWorkflow(selected.map(c => ({
+                kind: 'bst', id: Number(c.value), target_repo_id: repoId,
+            })))) {
+                _reload();
             }
-            if (errors.length) {
-                showErrorModal('Promote Errors', errors.map(function (e) { return '<div>' + e + '</div>'; }).join(''));
-            }
-            _reload();
         }
     );
 }
@@ -1802,28 +1783,12 @@ async function bulkExtPromote() {
 
     _showBulkPromoteModal('Promote External Refs', summary, commonTargets,
         async function (repoId, repoName) {
-            var errors = [];
-            for (var i = 0; i < selected.length; i++) {
-                try {
-                    var r = await fetch('/externals/' + selected[i].value + '/promote/', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _csrf },
-                        body: JSON.stringify({
-                            target_repo_id: repoId,
-                            external_ref_version_id: selected[i].dataset.versionPk
-                        }),
-                        credentials: 'same-origin'
-                    });
-                    if (!r.ok) {
-                        var d = await r.json().catch(function () { return {}; });
-                        errors.push((d.error || r.statusText) + ' (' + repoName + ')');
-                    }
-                } catch (e) { errors.push(e.message); }
+            if (await runPromotionWorkflow(selected.map(c => ({
+                kind: 'external', id: Number(c.value), target_repo_id: repoId,
+                external_ref_version_id: Number(c.dataset.versionPk),
+            })))) {
+                _reload();
             }
-            if (errors.length) {
-                showErrorModal('Promote Errors', errors.map(function (e) { return '<div>' + e + '</div>'; }).join(''));
-            }
-            _reload();
         }
     );
 }
@@ -1888,17 +1853,9 @@ async function bstPromoteFromList(buildPk, repoPk, repoName, sourceName) {
         `<p>Promote <strong>${sourceName}</strong> to <strong>${repoName}</strong>?</p>`,
         'Promote',
         async () => {
-            try {
-                const r = await fetch(`/builds/${buildPk}/bst-promote/`, {
-                    method: 'POST',
-                    headers: { 'X-CSRFToken': _csrf, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ target_repo_id: repoPk }),
-                    credentials: 'same-origin',
-                });
-                const d = await r.json().catch(() => ({}));
-                if (r.ok) { _reload(); }
-                else { showErrorModal('Promote Failed', d.error || r.statusText); }
-            } catch (e) { showErrorModal('Promote Error', e.message); }
+            if (await runPromotionWorkflow([{kind: 'bst', id: buildPk, target_repo_id: repoPk}])) {
+                _reload();
+            }
         }
     );
 }
@@ -1937,20 +1894,12 @@ async function externalPromoteFromList(externalPk, externalVersionPk, repoPk, re
         `<p>Promote <strong>${refName}</strong> to <strong>${repoName}</strong>?</p>`,
         'Promote',
         async () => {
-            try {
-                const r = await fetch(`/externals/${externalPk}/promote/`, {
-                    method: 'POST',
-                    headers: { 'X-CSRFToken': _csrf, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        target_repo_id: repoPk,
-                        external_ref_version_id: externalVersionPk,
-                    }),
-                    credentials: 'same-origin',
-                });
-                const d = await r.json().catch(() => ({}));
-                if (r.ok) { _reload(); }
-                else { showErrorModal('Promote Failed', d.error || r.statusText); }
-            } catch (e) { showErrorModal('Promote Error', e.message); }
+            if (await runPromotionWorkflow([{
+                kind: 'external', id: externalPk, target_repo_id: repoPk,
+                external_ref_version_id: externalVersionPk,
+            }])) {
+                _reload();
+            }
         }
     );
 }

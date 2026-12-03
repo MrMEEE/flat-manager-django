@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from .promotion_workflows import PromotionDependencyCheckView, PromotionWorkflowView
 
 app_name = 'flatpak'
 
@@ -44,6 +45,9 @@ urlpatterns = [
     path('builds/<int:pk>/delete/', views.BuildDeleteView.as_view(), name='build_delete'),
     path('builds/<int:pk>/cancel/', views.BuildCancelView.as_view(), name='build_cancel'),
     path('promotions/', views.PromotionListView.as_view(), name='promotion_list'),
+    path('promotions/dependencies/check/', PromotionDependencyCheckView.as_view(), name='promotion_dependency_check'),
+    path('promotions/workflows/', PromotionWorkflowView.as_view(), name='promotion_workflow'),
+    path('promotions/workflows/<int:pk>/', PromotionWorkflowView.as_view(), name='promotion_workflow_status'),
     path('promotions/status/', views.PromotionStatusBulkView.as_view(), name='promotion_status_bulk'),
     path('promotions/sync/', views.SyncReposView.as_view(), name='promotions_sync'),
     path('promotions/<int:pk>/delete/', views.PromotionDeleteView.as_view(), name='promotion_delete'),
