@@ -22,6 +22,9 @@ register_workflows(router, views)
 app_name = 'api'
 
 urlpatterns = [
+    path('promotion-workflows/check/', views.PromotionWorkflowAPIView.as_view(), {'check': True}, name='promotion-workflow-check'),
+    path('promotion-workflows/', views.PromotionWorkflowAPIView.as_view(), name='promotion-workflow'),
+    path('promotion-workflows/<int:pk>/', views.PromotionWorkflowAPIView.as_view(), name='promotion-workflow-status'),
     path('', include(router.urls)),
     path('v2/status', flathub.StatusView.as_view(), name='flathub-status'),
     path('v2/appstream', flathub.AppstreamView.as_view(), name='flathub-appstream'),

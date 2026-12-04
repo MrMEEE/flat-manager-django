@@ -389,20 +389,9 @@ function showErrorModal(title, msg) {
 
 async function bstPromote(buildPk, repoPk, repoName) {
     showConfirmModal('Promote Build', `Promote to "${repoName}"?`, 'Promote', async () => {
-        try {
-            const r = await fetch(`/builds/${buildPk}/bst-promote/`, {
-                method: 'POST',
-                headers: { 'X-CSRFToken': '{{ csrf_token }}', 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target_repo_id: repoPk }),
-                credentials: 'same-origin',
-            });
-            if (r.ok) {
-                setTimeout(() => window.location.reload(), 500);
-            } else {
-                const d = await r.json().catch(() => ({}));
-                showErrorModal('Promote Failed', d.error || r.statusText);
-            }
-        } catch (e) { showErrorModal('Promote Error', e.message); }
+        if (await runPromotionWorkflow([{kind: 'bst', id: buildPk, target_repo_id: repoPk}])) {
+            window.location.reload();
+        }
     });
 }
 

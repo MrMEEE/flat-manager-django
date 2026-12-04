@@ -1,4 +1,5 @@
 from rest_framework import viewsets, status
+from rest_framework.views import APIView
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, IsAdminUser, AllowAny
@@ -6,10 +7,10 @@ from .permissions import IsAdmin, CanBuild, CanRepoAdmin
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters
 from django.db.models import Q
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied, ValidationError as DjangoValidationError
 from django.shortcuts import get_object_or_404
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
 from apps.users.models import User, UserProfile, APIToken
 from apps.users.mixins import scope_queryset_for_user, apply_default_organisation, resolve_create_organisation
@@ -40,6 +41,61 @@ def api_create_organisation(request, resource):
         raise PermissionDenied(str(exc))
     except DjangoValidationError as exc:
         raise ValidationError({'organisation_id': exc.messages})
+
+
+class PromotionQueueUnavailable(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+
+def api_submit_promotion(user, item, options):
+    from apps.flatpak.utils.promotion_dependencies import DependencyCheckError, enforce_dependencies
+    from apps.flatpak.promotion_workflows import WorkflowDispatchError, create_workflow
+    try:
+        enforce_dependencies(
+            user, item, options.get('allow_missing_dependencies', False),
+            options.get('accepted_repository_ids', []),
+        )
+        return create_workflow(user, dict(
+            items=[item],
+            dependency_policy='ignore' if options.get('allow_missing_dependencies', False) else 'require',
+            accepted_repository_ids=options.get('accepted_repository_ids', []),
+        ))
+    except DependencyCheckError as exc:
+        raise ValidationError({
+            'detail': str(exc),
+            'missing_dependencies': getattr(exc, 'plan', {}).get('missing_dependencies', []),
+        })
+    except DjangoValidationError as exc:
+        raise ValidationError({'detail': exc.messages})
+    except WorkflowDispatchError as exc:
+        raise PromotionQueueUnavailable(str(exc))
+
+
+class PromotionWorkflowAPIView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, check=False):
+        from apps.flatpak.promotion_workflows import (
+            WorkflowDispatchError, create_workflow, workflow_plan, workflow_result,
+        )
+        from apps.flatpak.utils.promotion_dependencies import DependencyCheckError
+        try:
+            if check:
+                return Response(workflow_plan(request.user, request.data))
+            workflow = create_workflow(request.user, request.data)
+            return Response(workflow_result(workflow), status=status.HTTP_202_ACCEPTED)
+        except (DjangoValidationError, DependencyCheckError, IntegrityError) as exc:
+            raise ValidationError({'detail': str(exc)})
+        except DjangoPermissionDenied as exc:
+            raise PermissionDenied(str(exc))
+        except WorkflowDispatchError as exc:
+            return Response(workflow_result(exc.workflow), status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    def get(self, request, pk):
+        from apps.flatpak.models import PromotionWorkflow
+        from apps.flatpak.promotion_workflows import workflow_result
+        workflow = get_object_or_404(PromotionWorkflow, pk=pk, created_by=request.user)
+        return Response(workflow_result(workflow))
 
 
 class UserViewSet(viewsets.ModelViewSet):
@@ -511,30 +567,15 @@ class BuildViewSet(viewsets.ReadOnlyModelViewSet):
         data = PromotionRequestSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         scoped_build = self.get_object()
-        with transaction.atomic():
-            build = Build.objects.select_for_update().get(pk=scoped_build.pk)
-            if build.status != 'published':
-                raise ValidationError({'detail': 'Build must be published before promoting.'})
-            target = next((repo for repo in get_available_promotion_targets(build)
-                           if repo.pk == data.validated_data['target_repo_id']), None)
-            if target is None:
-                raise ValidationError({'target_repo_id': 'Prerequisites not met or already promoted.'})
-            promotion, created = Promotion.objects.get_or_create(
-                build=build, target_repo=target,
-                defaults={'package': build.package, 'status': 'pending', 'promoted_by': request.user},
-            )
-            if not created:
-                if promotion.status != 'failed':
-                    raise ValidationError({'target_repo_id': 'Promotion already exists.'})
-                promotion.status = 'pending'
-                promotion.error_message = ''
-                promotion.completed_at = None
-                promotion.promoted_by = request.user
-                promotion.save(update_fields=['status', 'error_message', 'completed_at', 'promoted_by'])
-        from apps.flatpak.tasks import promote_build_task
-        promote_build_task.delay(promotion.pk)
+        if scoped_build.status != 'published':
+            raise ValidationError({'detail': 'Build must be published before promoting.'})
+        workflow = api_submit_promotion(request.user, {
+            'kind': 'build', 'id': scoped_build.pk,
+            'target_repo_id': data.validated_data['target_repo_id'],
+        }, data.validated_data)
+        promotion = Promotion.objects.get(pk=workflow.plan['items'][0]['promotion_id'])
         return Response(
-            {'promotion_id': promotion.pk, 'status': promotion.status},
+            {'promotion_id': promotion.pk, 'status': promotion.status, 'workflow_id': workflow.pk},
             status=status.HTTP_202_ACCEPTED,
         )
     
@@ -661,28 +702,21 @@ class ExternalRefViewSet(viewsets.ModelViewSet):
         data = PromotionRequestSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         scoped_external = self.get_object()
-        with transaction.atomic():
-            external = ExternalRef.objects.select_for_update().get(pk=scoped_external.pk)
-            versions = external.versions.filter(status='published')
-            version_id = data.validated_data.get('external_ref_version_id')
-            if version_id is not None:
-                version = get_object_or_404(versions, pk=version_id)
-            else:
-                version = versions.order_by('-pulled_at', '-pk').first()
-            if version is None:
-                raise ValidationError({'detail': 'No published External ref version available.'})
-            target = next((repo for repo in get_available_external_ref_promotion_targets(external, version)
-                           if repo.pk == data.validated_data['target_repo_id']), None)
-            if target is None:
-                raise ValidationError({'target_repo_id': 'Prerequisites not met or already promoted.'})
-            promotion = ExternalRefPromotion.objects.create(
-                external_ref=external, external_ref_version=version, target_repo=target,
-                status='pending', promoted_by=request.user,
-            )
-        from apps.flatpak.tasks import promote_external_ref_task
-        promote_external_ref_task.delay(promotion.pk)
+        versions = scoped_external.versions.filter(status='published')
+        version_id = data.validated_data.get('external_ref_version_id')
+        version = (get_object_or_404(versions, pk=version_id) if version_id is not None
+                   else versions.order_by('-pulled_at', '-pk').first())
+        if version is None:
+            raise ValidationError({'detail': 'No published External ref version available.'})
+        workflow = api_submit_promotion(request.user, {
+            'kind': 'external', 'id': scoped_external.pk,
+            'external_ref_version_id': version.pk,
+            'target_repo_id': data.validated_data['target_repo_id'],
+        }, data.validated_data)
+        promotion = ExternalRefPromotion.objects.get(pk=workflow.plan['items'][0]['promotion_id'])
         return Response(
-            {'promotion_id': promotion.pk, 'external_ref_version_id': version.pk, 'status': promotion.status},
+            {'promotion_id': promotion.pk, 'external_ref_version_id': promotion.external_ref_version_id,
+             'status': promotion.status, 'workflow_id': workflow.pk},
             status=status.HTTP_202_ACCEPTED,
         )
 

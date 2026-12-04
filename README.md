@@ -2,7 +2,7 @@
 
 A modern reimplementation of [flat-manager](https://github.com/flatpak/flat-manager) in Python/Django, with flatpak lifecycle management, extended with RPM package management, LDAP authentication, and a Bootstrap 5 web UI.
 
-**Current version:** 1.0.41
+**Current version:** 1.1.0
 
 ## Features
 
@@ -222,6 +222,59 @@ flat-manager-django/
 | `/promotions/sync/` | Admin | Sync all repos |
 | `/promotions/<pk>/delete/` | Build Admin | Delete promotion |
 | `/promotions/<pk>/retry/` | Build Admin | Retry promotion |
+| `/promotions/dependencies/check/` | Promotion permission | Read-only dependency preflight (POST) |
+| `/promotions/workflows/` | Promotion permission | Submit a dependency-controlled workflow (POST) |
+| `/promotions/workflows/<pk>/` | Workflow owner | Per-operation status and errors (GET) |
+
+Single and bulk promotions inspect the metadata of the actual published content,
+not just the External dependency snapshot. Runtime requirements (including
+SDKs used as runtimes) must be present in the destination or provided by another
+item in the same batch. Selected runtimes are promoted before their consumers;
+failed imports or runtime promotions stop dependent applications.
+
+Missing dependencies open a Bootstrap modal offering cancellation, importing
+available dependencies, or explicitly continuing without them. Only enabled
+upstreams are searched (Flathub is enabled by default). Dependencies available
+in a parent/child repository are copied, not counted as already present.
+An unrelated managed repository can instead be explicitly accepted as a runtime
+provider; this consent is recorded in the workflow. Clients must enable that
+provider themselves: accepting it does not change client remote configuration.
+
+Imports are published in the highest parent of the application's source repository,
+then promoted down through the source and destination. Choose an import root when
+there are multiple highest parents. Other required parent branches must already
+contain the imported dependency version; chain prerequisites are never bypassed.
+Importing requires scoped External creation, sync, publication and promotion
+permissions, plus an organisation selection where required. The progress modal
+shows running/completed/failed operations and resumes after a page refresh.
+Closing it does not cancel queued work.
+
+The token API provides equivalent endpoints:
+
+| Method and endpoint | Purpose |
+|---|---|
+| `POST /api/promotion-workflows/check/` | Dependency plan, upstream availability, root and organisation choices |
+| `POST /api/promotion-workflows/` | Reserve and queue the workflow |
+| `GET /api/promotion-workflows/<id>/` | Workflow status, steps, errors and reserved promotion IDs |
+
+Submit `items` with `kind` (`build`, `external`, or `bst`), numeric source `id`,
+`target_repo_id`, and optionally `external_ref_version_id`. Set `dependency_policy`
+to `require` (default), `import`, `ignore`, or `accept`, and optionally provide
+`accepted_repository_ids`, `import_roots` (source ID to highest-parent ID), and
+`organisation_id`. Metadata inspection failures are errors, not permission to
+promote. Workflows reserve individual promotions before queuing to prevent
+duplicate submissions; broker failures fail the workflow and its reservations.
+
+Individual promotion API endpoints also reject missing dependencies by default.
+Use `allow_missing_dependencies: true` for an explicit override or
+`accepted_repository_ids` for unrelated providers. Their responses retain
+`promotion_id` and also return `workflow_id`. To retry a failed workflow-owned
+promotion, submit it again through the promotion dialog or API rather than using
+the legacy individual retry button. Ansible batch promotions submit one real
+workflow per readiness round and expose `dependency_policy` and import options.
+
+After upgrading, apply migrations and reload the Celery operations worker so it
+registers `apps.flatpak.tasks.promotion_workflow_task`.
 
 #### BuildStream Sources
 
@@ -241,6 +294,14 @@ flat-manager-django/
 | `/bst-promotions/<pk>/delete/` | Build Admin | Delete BST promotion |
 
 #### External Refs
+
+Dependency snapshots are refreshed when an External is pulled. They include
+runtime requirements declared in upstream metadata, including SDKs used as
+application runtimes. Build-only `sdk` and `base` declarations are excluded:
+BaseApp content is bundled into the application during building and does not
+need to be installed separately on clients.
+Pull existing Externals again to refresh snapshots collected before a dependency
+detection fix.
 
 | URL | Permission | Description |
 |---|---|---|

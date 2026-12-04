@@ -736,6 +736,7 @@ class Promotion(models.Model):
     build = models.ForeignKey(Build, on_delete=models.CASCADE, related_name='promotions')
     package = models.ForeignKey(Package, on_delete=models.CASCADE, related_name='promotions')
     target_repo = models.ForeignKey(Repository, on_delete=models.CASCADE, related_name='promotions')
+    workflow = models.ForeignKey('PromotionWorkflow', on_delete=models.SET_NULL, null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     error_message = models.TextField(blank=True)
     promoted_by = models.ForeignKey(
@@ -771,6 +772,7 @@ class BstPromotion(models.Model):
     ]
 
     build = models.ForeignKey(Build, on_delete=models.CASCADE, related_name='bst_promotions')
+    workflow = models.ForeignKey('PromotionWorkflow', on_delete=models.SET_NULL, null=True, blank=True)
     bst_source = models.ForeignKey(
         BuildStreamSource, on_delete=models.CASCADE, related_name='promotions'
     )
@@ -973,6 +975,16 @@ class ExternalRefVersion(models.Model):
         )
 
 
+class PromotionWorkflow(models.Model):
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    status = models.CharField(max_length=20, default='pending')
+    plan = models.JSONField(default=dict)
+    steps = models.JSONField(default=list)
+    error_message = models.TextField(blank=True)
+
+
 class ExternalRefPromotion(models.Model):
     """
     Tracks promotion of a published ExternalRef to a child repository.
@@ -988,6 +1000,7 @@ class ExternalRefPromotion(models.Model):
     external_ref = models.ForeignKey(
         ExternalRef, on_delete=models.CASCADE, related_name='promotions'
     )
+    workflow = models.ForeignKey('PromotionWorkflow', on_delete=models.SET_NULL, null=True, blank=True)
     external_ref_version = models.ForeignKey(
         'ExternalRefVersion',
         on_delete=models.CASCADE,
