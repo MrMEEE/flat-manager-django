@@ -679,6 +679,9 @@ fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 %changelog
+* Fri Dec 04 2026 Release Bot <m@rtinjuhl.dk> - 1.1.1-1
+- Release 1.1.1
+
 * Thu Dec 03 2026 Release Bot <m@rtinjuhl.dk> - 1.1.0-1
 - Release 1.1.0
 
