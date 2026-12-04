@@ -29,6 +29,21 @@ def _temp_env():
     env['TMPDIR'] = temp_base
     env['TEMP'] = temp_base
     env['TMP'] = temp_base
+
+    # XDG_RUNTIME_DIR defaults to a tmpfs sized at 10% of RAM (systemd-logind
+    # RuntimeDirectorySize=), which is far smaller than disk and can make
+    # flatpak-builder/bwrap fail with "no space left" independently of real
+    # disk space. Redirect it (and the XDG_CACHE_HOME fallback some build
+    # tools use) onto the same disk-backed temp base.
+    runtime_dir = os.path.join(temp_base, 'xdg-runtime')
+    os.makedirs(runtime_dir, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
+    env['XDG_RUNTIME_DIR'] = runtime_dir
+
+    cache_dir = os.path.join(temp_base, 'xdg-cache')
+    os.makedirs(cache_dir, exist_ok=True)
+    env['XDG_CACHE_HOME'] = cache_dir
+
     return env
 
 
